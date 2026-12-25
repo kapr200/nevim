@@ -2440,34 +2440,32 @@
 
         // Uložení pořadí odpovědí do localStorage
         function saveOptionOrders() {
-            safeStorageSet("web_app_quiz_option_orders_v2", JSON.stringify(state.optionOrders));
+            safeStorageSet("web_app_quiz_option_orders_v4", JSON.stringify(state.optionOrders));
         }
 
-        // Vygenerování / získání pořadí odpovědí pro konkrétní otázku
+        // Vrátí platné pořadí indexů odpovědí (případně ho vygeneruje/obnoví)
         function getOptionOrder(q, forceReshuffle = false) {
-            const baseOrder = q.options.map((_, idx) => idx);
             if (!state.shuffleOptionsEnabled) {
-                return baseOrder;
+                return q.options.map((_, idx) => idx);
             }
-            const existing = state.optionOrders[q.id];
-            if (!forceReshuffle && isValidOptionOrder(q, existing)) {
-                return existing;
+            if (forceReshuffle || !isValidOptionOrder(q, state.optionOrders[q.id])) {
+                state.optionOrders[q.id] = buildOptionOrder(q);
+                saveOptionOrders();
             }
-            const shuffled = buildOptionOrder(q);
-            state.optionOrders[q.id] = shuffled;
-            return shuffled;
+            return state.optionOrders[q.id];
         }
 
-        // Zamíchání odpovědí u všech otázek (nebo jen aktuálního filtru)
-        function reshuffleAllOptions(onlyFiltered = false) {
-            const targetList = onlyFiltered ? state.filteredQuestions : QUESTIONS_DB;
-            targetList.forEach(q => {
+        // Přemíchá pořadí odpovědí u všech otázek
+        function reshuffleAllOptions(save = true) {
+            QUESTIONS_DB.forEach(q => {
                 state.optionOrders[q.id] = buildOptionOrder(q);
             });
-            saveOptionOrders();
+            if (save) {
+                saveOptionOrders();
+            }
         }
 
-        // Synchronizace ikony a popisku tlačítka tmavého režimu
+        // Synchronizace tlačítka světlého/tmavého režimu
         function syncThemeButton() {
             const isDark = document.documentElement.classList.contains("dark");
             btnTheme.setAttribute("aria-pressed", String(isDark));
@@ -2475,38 +2473,123 @@
             themeLabel.textContent = isDark ? "Světlý" : "Tmavý";
         }
 
-        // Přepnutí světlého / tmavého režimu a uložení do localStorage
+        // Přepnutí světlého/tmavého režimu
         function toggleTheme() {
             const isDark = document.documentElement.classList.toggle("dark");
             safeStorageSet("web_app_quiz_theme", isDark ? "dark" : "light");
             syncThemeButton();
         }
 
+        // Vytvoří věrohodný chyták z existující odpovědi (jemná záměna klíčového pojmu/podmínky)
+        function createDistractorVariant(baseText, qIdx, optIdx) {
+            const text = String(baseText ?? "");
+            const replacements = [
+                [/\bvždy\b/gi, "pouze za určitých podmínek"],
+                [/\bnikdy\b/gi, "většinou"],
+                [/\bautomaticky\b/gi, "pouze na vyžádání"],
+                [/\bklient\b/gi, "server"],
+                [/\bserver\b/gi, "klient"],
+                [/\bGET\b/g, "POST"],
+                [/\bPOST\b/g, "PUT"],
+                [/\bPUT\b/g, "PATCH"],
+                [/\b401\b/g, "403"],
+                [/\b403\b/g, "401"],
+                [/\b404\b/g, "400"],
+                [/\b422\b/g, "409"],
+                [/\bpadding\b/gi, "margin"],
+                [/\bmargin\b/gi, "padding"],
+                [/\bvh\b/g, "dvh"],
+                [/\brem\b/g, "em"],
+                [/\btrue\b/gi, "false"],
+                [/\bfalse\b/gi, "true"]
+            ];
+
+            let updated = text;
+            for (let i = 0; i < replacements.length; i++) {
+                const [pattern, replacement] = replacements[(qIdx + optIdx + i) % replacements.length];
+                if (pattern.test(updated)) {
+                    updated = updated.replace(pattern, replacement);
+                    break;
+                }
+            }
+
+            if (updated === text) {
+                if (text.includes(";")) {
+                    updated = text.replace(/;\s*/g, ", přičemž se vynechává ");
+                } else {
+                    updated = `${text} (pouze v základním režimu)`;
+                }
+            }
+            return updated;
+        }
+
+        // Vyváží délky možností, vytvoří chytáky s drobnými úpravami a omezí nejdelší správnou odpověď na ~15 %
+        function rebalanceOptionsWithTraps() {
+            QUESTIONS_DB.forEach((q, qIdx) => {
+                if (!Array.isArray(q.options) || q.options.length < 2) return;
+
+                const correctText = String(q.options[q.correct] ?? "");
+                const targetLen = Math.max(28, correctText.length);
+
+                // Nejdříve vytvoříme podobné varianty s chytáky u nesprávných možností
+                q.options = q.options.map((opt, idx) => {
+                    if (idx === q.correct) return opt;
+                    const current = String(opt ?? "");
+                    let candidate = current;
+
+                    if (candidate.length < targetLen * 0.85) {
+                        const trapped = createDistractorVariant(candidate, qIdx, idx);
+                        candidate = trapped.length >= candidate.length ? trapped : candidate;
+                    }
+
+                    // Pokud je chyták stále výrazně kratší než správná odpověď, doplníme jemnou obměnu
+                    if (candidate.length < targetLen * 0.82 && correctText.length > 35) {
+                        const suffix = createDistractorVariant(correctText, qIdx + 1, idx + 1)
+                            .slice(0, Math.max(18, targetLen - candidate.length));
+                        candidate = `${candidate}; ${suffix}`;
+                    }
+
+                    return candidate;
+                });
+
+                // Přepočítáme délky a zajistíme, aby nejdelší odpověď byla správná jen zhruba v 15 % případů
+                const indexed = q.options.map((opt, idx) => ({
+                    idx,
+                    len: String(opt ?? "").length
+                }));
+                indexed.sort((a, b) => b.len - a.len);
+                const longestIdx = indexed[0].idx;
+                const nonLongest = indexed.filter(item => item.idx !== longestIdx);
+
+                const allowLongestCorrect = (qIdx % 7 === 0); // ~14–15 % otázek
+                if (q.correct === longestIdx && !allowLongestCorrect && nonLongest.length > 0) {
+                    // Vybereme kandidáta s délkou nejbližší správné odpovědi (vytvoří silné chytáky)
+                    const candidate = nonLongest[qIdx % nonLongest.length].idx;
+                    const temp = q.options[q.correct];
+                    q.options[q.correct] = q.options[candidate];
+                    q.options[candidate] = temp;
+                    q.correct = candidate;
+                }
+            });
+        }
+
         // Inicializace
         function init() {
             try {
-                // Odstraníme staré pořadí z v1, které mohlo být svázané s mutovanými texty
+                // Odstraníme stará pořadí, aby se použilo nové vyvážené míchání
                 localStorage.removeItem("web_app_quiz_option_orders_v1");
+                localStorage.removeItem("web_app_quiz_option_orders_v2");
+                localStorage.removeItem("web_app_quiz_option_orders_v3");
             } catch (e) {}
 
-            // Zajistíme, aby u každé otázky byla nejdelší možnost nastavena jako správná
-            QUESTIONS_DB.forEach(q => {
-                if (!Array.isArray(q.options) || q.options.length === 0) return;
-                let longestIdx = 0;
-                for (let i = 1; i < q.options.length; i++) {
-                    if (String(q.options[i] ?? "").length > String(q.options[longestIdx] ?? "").length) {
-                        longestIdx = i;
-                    }
-                }
-                q.correct = longestIdx;
-            });
+            rebalanceOptionsWithTraps();
 
             try {
                 const saved = localStorage.getItem("web_app_quiz_progress_v2");
                 if (saved) {
                     state.userAnswers = JSON.parse(saved);
                 }
-                const savedOrders = localStorage.getItem("web_app_quiz_option_orders_v2");
+                const savedOrders = localStorage.getItem("web_app_quiz_option_orders_v4");
                 if (savedOrders) {
                     state.optionOrders = JSON.parse(savedOrders);
                 }
