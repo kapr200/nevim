@@ -2489,6 +2489,18 @@
                 localStorage.removeItem("web_app_quiz_option_orders_v1");
             } catch (e) {}
 
+            // Zajistíme, aby u každé otázky byla nejdelší možnost nastavena jako správná
+            QUESTIONS_DB.forEach(q => {
+                if (!Array.isArray(q.options) || q.options.length === 0) return;
+                let longestIdx = 0;
+                for (let i = 1; i < q.options.length; i++) {
+                    if (String(q.options[i] ?? "").length > String(q.options[longestIdx] ?? "").length) {
+                        longestIdx = i;
+                    }
+                }
+                q.correct = longestIdx;
+            });
+
             try {
                 const saved = localStorage.getItem("web_app_quiz_progress_v2");
                 if (saved) {
